@@ -19,6 +19,7 @@
  */
 
 const net = require('net');
+const fs = require('fs');
 const dgram = require('dgram');
 const http = require('http');
 const crypto = require('crypto');
@@ -41,7 +42,7 @@ const MAC       = (arg('mac', '')).toLowerCase();   // optional: find camera by 
 const DEBUG     = process.argv.includes('--debug');
 let currentIp   = IP_HINT;                           // resolved IP (survives DHCP changes)
 
-if (!DEVICE_ID || !PASSWORD) {
+if (!DEVICE_ID || process.argv.indexOf('--password') === -1) {
 	console.error('usage: node v380-mjpeg.js --id <deviceId> --password <pw> [--ip <ip>] [--user <u>] [--port 8800] [--http 8080]');
 	console.error('  (--ip is optional; the camera is auto-discovered by its device id and re-resolved on every reconnect)');
 	process.exit(2);
@@ -77,12 +78,22 @@ function localIPv4() {
 function localSubnet()    { const a = localIPv4(); if (!a) return null; const p = a.split('.'); return `${p[0]}.${p[1]}.${p[2]}.0/24`; }
 function localBroadcast() { const a = localIPv4(); if (!a) return null; const p = a.split('.'); return `${p[0]}.${p[1]}.${p[2]}.255`; }
 function macLookup(mac) {
-	try {
-		const out = cp.execSync('ip neigh', { timeout: 3000 }).toString();
-		const line = out.split('\n').find((l) => l.toLowerCase().includes(mac));
-		if (line) { const ip = line.split(/\s+/)[0]; if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return ip; }
-	} catch {}
-	return null;
+    try {
+        const cmd = process.platform === 'darwin' ? 'arp -an' : 'ip neigh';
+        const out = cp.execSync(cmd, { timeout: 3000 }).toString();
+
+        const line = out.split('\n').find((l) => l.toLowerCase().includes(mac.toLowerCase()));
+
+        if (line) {
+            const match = line.match(/\((\d+\.\d+\.\d+\.\d+)\)/);
+            if (match) return match[1];
+
+            const ip = line.split(/\s+/)[0];
+            if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return ip;
+        }
+    } catch {}
+
+    return null;
 }
 function discoverByMac(mac) {
 	if (!mac) return null;
@@ -182,12 +193,16 @@ async function authenticate() {
 		cmd.writeUInt32LE(1, 9);
 		cmd.writeUInt32LE(DEVICE_ID >>> 0, 13);
 		Buffer.from(USER, 'ascii').copy(cmd, 49, 0, Math.min(USER.length, 32));
+		dbg('[AUTH] device id:', cmd.readUInt32LE(13));
+dbg('[AUTH] username:', JSON.stringify(USER));
+dbg('[AUTH] username bytes:', cmd.subarray(49, 81).toString('hex'));
 		encPw.copy(cmd, 81, 0, 64);
 		s.write(cmd);
 
 		const resp = await readAtLeast(s, 60, 5000);
 		const respCmd = resp.readUInt32LE(0);
 		if (respCmd !== 1168) throw new Error(`auth: unexpected cmd ${respCmd} (want 1168)`);
+		dbg('[AUTH] raw response:', resp.subarray(0, 24).toString('hex'));
 		const result = resp.readUInt32LE(4);
 		if (result !== 1001) {
 			const m = { 1011: 'invalid username', 1012: 'invalid password', 1018: 'invalid device id' }[result] || `result ${result}`;
@@ -239,7 +254,51 @@ let latestJpeg = null;
 let frameCount = 0;
 let lastFrame = Date.now();
 const clients = new Set(); // MJPEG http responses
+const h264Dump = fs.createWriteStream('/tmp/v380-test.h264');
+let ffmpeg = null;
 
+function startFFmpeg() {
+    if (ffmpeg && !ffmpeg.killed) return;
+
+    const dir = require('path').join(__dirname, 'public', 'hls');
+    fs.mkdirSync(dir, { recursive: true });
+
+    log('[FFMPEG] starting...');
+
+    ffmpeg = cp.spawn(process.env.FFMPEG_PATH || 'ffmpeg', [
+        '-y',
+        '-hide_banner',
+        '-loglevel', 'warning',
+        '-fflags', '+genpts',
+        '-f', 'h264',
+        '-i', 'pipe:0',
+        '-c:v', 'copy',
+        '-f', 'hls',
+        '-hls_time', '1',
+        '-hls_list_size', '5',
+        '-hls_flags', 'delete_segments+append_list',
+        '-hls_segment_filename',
+        require('path').join(dir, 'segment_%03d.ts'),
+        require('path').join(dir, 'index.m3u8')
+    ]);
+
+    ffmpeg.on('spawn', () => log('[FFMPEG] process started'));
+
+    ffmpeg.on('error', e => log('[FFMPEG] ERROR:', e.message));
+
+    ffmpeg.stderr.on('data', d =>
+        process.stderr.write('[FFMPEG] ' + d)
+    );
+
+    ffmpeg.stdin.on('error', e =>
+        log('[FFMPEG] stdin ERROR:', e.message)
+    );
+
+    ffmpeg.on('close', code => {
+    	log('[FFMPEG] exited:', code);
+    	ffmpeg = null;
+	});
+}
 function pushJpeg(jpeg) {
 	latestJpeg = jpeg;
 	frameCount++;
@@ -281,6 +340,11 @@ function makeParser() {
 			if (full.length < 16) continue;
 			const body = Buffer.from(full.subarray(16)); // strip inner 16-byte frame header
 			if (state.deviceVersion > 30) decryptVideoFrame(body);
+			h264Dump.write(body);
+			if (ffmpeg && ffmpeg.stdin && ffmpeg.stdin.writable) {
+				ffmpeg.stdin.write(body);
+			}
+			lastFrame = Date.now();
 			if (body[0] === 0xff && body[1] === 0xd8) {   // JPEG SOI
 				pushJpeg(body);
 				if (frameCount === 1 || frameCount % 100 === 0) dbg(`[VIDEO] frame ${frameCount} (${body.length} bytes)`);
@@ -304,6 +368,7 @@ async function runOnce() {
 	if (!currentIp) throw new Error(`camera ${DEVICE_ID} not found (native discovery + MAC + --ip all failed)`);
 	await authenticate();
 	streamSock = await streamLogin();
+	startFFmpeg();
 	const parser = makeParser();
 	lastFrame = Date.now();
 	await new Promise((resolve) => {
@@ -329,11 +394,56 @@ async function runForever() {
 }
 
 // ---- HTTP server ---------------------------------------------------------
-const PAGE = `<!doctype html><meta charset=utf-8><title>V380 ${DEVICE_ID}</title>
-<style>body{margin:0;background:#111;color:#ccc;font:14px system-ui;text-align:center}
-img{max-width:100%;height:auto}h1{font-size:14px;font-weight:400;padding:8px;margin:0}</style>
-<h1>V380 camera ${DEVICE_ID} (auto-discovered) — live MJPEG</h1>
-<img src="/stream" alt="stream">`;
+const PAGE = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V380 ${DEVICE_ID}</title>
+<style>
+body {
+    margin: 0;
+    background: #111;
+    color: #ccc;
+    font: 14px system-ui;
+    text-align: center;
+}
+h1 {
+    font-size: 14px;
+    font-weight: 400;
+    padding: 12px;
+    margin: 0;
+}
+video {
+    width: 100%;
+    max-height: calc(100vh - 45px);
+    background: #000;
+}
+</style>
+</head>
+<body>
+<h1>V380 camera ${DEVICE_ID} — Live HLS</h1>
+<video id="video" controls autoplay muted playsinline></video>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+<script>
+const video = document.getElementById('video');
+const source = '/hls/index.m3u8';
+
+if (Hls.isSupported()) {
+    const hls = new Hls({
+        liveSyncDurationCount: 3
+    });
+    hls.loadSource(source);
+    hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        video.play().catch(console.error);
+    });
+} else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    video.src = source;
+}
+</script>
+</body>
+</html>`;
 
 http.createServer((req, res) => {
 	if (req.url === '/' || req.url === '/index.html') {
@@ -351,6 +461,33 @@ http.createServer((req, res) => {
 		clients.add(res);
 		if (latestJpeg) pushJpeg.call(null, latestJpeg); // prime with current frame
 		req.on('close', () => clients.delete(res));
+	} else if (req.url.startsWith('/hls/')) {
+    	const name = req.url.slice('/hls/'.length);
+		if (!/^index\.m3u8$|^segment_\d+\.ts$/.test(name)) {
+			res.writeHead(404);
+			res.end('not found');
+			return;
+		}
+
+		const file = require('path').join(__dirname, 'public', 'hls', name);
+
+		const type = name.endsWith('.m3u8')
+			? 'application/vnd.apple.mpegurl'
+			: 'video/mp2t';
+
+		const stream = fs.createReadStream(file);
+
+		stream.on('error', () => {
+			if (!res.headersSent) res.writeHead(404);
+			res.end('not found');
+		});
+
+		res.writeHead(200, {
+			'Content-Type': type,
+			'Cache-Control': 'no-cache'
+		});
+
+		stream.pipe(res);
 	} else {
 		res.writeHead(404); res.end('not found');
 	}
